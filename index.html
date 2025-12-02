@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>手势控制宇宙群星 - High Tech Hand</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        #video-container { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; } 
+        /* 隐藏原始视频，只显示3D效果 */
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #0ff; font-size: 20px; text-align: center; z-index: 10;
+            text-shadow: 0 0 10px #0ff;
+        }
+        .instruction {
+            position: absolute; bottom: 20px; width: 100%; text-align: center;
+            color: rgba(255,255,255,0.5); font-size: 14px; pointer-events: none; z-index: 5;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">正在初始化神经连接...<br>请允许摄像头权限</div>
+    <div id="canvas-container"></div>
+    <div class="instruction">张手：扩散 | 握拳：汇聚 | 前后移动：缩放</div>
+    
+    <!-- 引入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- 引入 MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        // --- 1. Three.js 场景设置 ---
+        const scene = new THREE.Scene();
+        // 添加一点背景雾气
+        scene.fog = new THREE.FogExp2(0x000000, 0.0005);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 2000);
+        camera.position.z = 1000;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        // --- 2. 创建宇宙粒子系统 (Stars) ---
+        const particleCount = 6000;
+        const particlesGeometry = new THREE.BufferGeometry();
+        const positions = [];
+        const velocities = []; // 存储每个粒子的速度
+        const originalPositions = []; // 记忆初始位置
+
+        for (let i = 0; i < particleCount; i++) {
+            // 随机分布
+            const x = (Math.random() - 0.5) * 3000;
+            const y = (Math.random() - 0.5) * 3000;
+            const z = (Math.random() - 0.5) * 3000;
+            positions.push(x, y, z);
+            originalPositions.push(x, y, z);
+            velocities.push(0, 0, 0);
+        }
+
+        particlesGeometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        
+        // 粒子材质
+        const particlesMaterial = new THREE.PointsMaterial({
+            color: 0xffffff,
+            size: 4,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending
+        });
+
+        const starField = new THREE.Points(particlesGeometry, particlesMaterial);
+        scene.add(starField);
+
+        // --- 3. 创建高科技手部骨骼 (Skeleton) ---
+        // 21个关节球体
+        const jointMeshes = [];
+        const jointMaterial = new THREE.MeshBasicMaterial({ color: 0x00ffff }); // 青色
+        const boneMaterial = new THREE.LineBasicMaterial({ color: 0x0088ff, linewidth: 2 }); // 深蓝线条
+        
+        // 初始化21个关节
+        for(let i=0; i<21; i++){
+            const geometry = new THREE.SphereGeometry(8, 8, 8); // 关节大小
+            const mesh = new THREE.Mesh(geometry, jointMaterial);
+            mesh.visible = false;
+            scene.add(mesh);
+            jointMeshes.push(mesh);
+        }
+
+        // 手部连线定义 (MediaPipe标准)
+        const handConnections = [
+            [0,1], [1,2], [2,3], [3,4],         // 拇指
+            [0,5], [5,6], [6,7], [7,8],         // 食指
+            [0,9], [9,10], [10,11], [11,12],    // 中指
+            [0,13], [13,14], [14,15], [15,16],  // 无名指
+            [0,17], [17,18], [18,19], [19,20],  // 小指
+            [5,9], [9,13], [13,17]              // 手掌连接
+        ];
+
+        // 初始化连线
+        const boneLines = [];
+        handConnections.forEach(pair => {
+            const geometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]);
+            const line = new THREE.Line(geometry, boneMaterial);
+            line.visible = false;
+            scene.add(line);
+            boneLines.push({ line: line, indices: pair });
+        });
+
+        // --- 4. 交互逻辑变量 ---
+        let isHandDetected = false;
+        let handCenter = new THREE.Vector3(0, 0, 0);
+        let pinchStrength = 0; // 0 = 张开, 1 = 握拳
+        let handZDepth = 0; // 手离摄像头的距离模拟
+
+        // --- 5. MediaPipe Hands 设置 ---
+        const videoElement = document.createElement('video'); // 隐形video用于抓流
+
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandDetected = true;
+                const landmarks = results.multiHandLandmarks[0]; // 只取第一只手
+
+                // A. 更新骨骼位置
+                updateSkeleton(landmarks);
+
+                // B. 计算交互状态
+                calculateHandState(landmarks);
+
+            } else {
+                isHandDetected = false;
+                // 隐藏手部模型
+                jointMeshes.forEach(m => m.visible = false);
+                boneLines.forEach(b => b.line.visible = false);
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+        cameraUtils.start();
+
+        // --- 6. 辅助函数：坐标映射与状态计算 ---
+        
+        function updateSkeleton(landmarks) {
+            // MediaPipe 坐标是 0-1 (归一化)，需要映射到 Three.js 的世界坐标
+            // 假设屏幕中心是 (0,0)，宽度范围 approx -800 to 800
+            
+            const widthFactor = 1600;
+            const heightFactor = 900;
+            const positions3D = [];
+
+            landmarks.forEach((lm, index) => {
+                // x轴取反，因为摄像头是镜像的
+                const x = -(lm.x - 0.5) * widthFactor;
+                const y = -(lm.y - 0.5) * heightFactor;
+                // z 坐标 MediaPipe 也会给一个相对深度
+                const z = -lm.z * widthFactor + 500; // +500 让手显示在粒子前面
+
+                const vector = new THREE.Vector3(x, y, z);
+                positions3D.push(vector);
+
+                // 更新关节 Mesh
+                jointMeshes[index].position.copy(vector);
+                jointMeshes[index].visible = true;
+
+                // 简单的脉冲发光效果
+                const scale = 1 + Math.sin(Date.now() * 0.005) * 0.2;
+                jointMeshes[index].scale.set(scale, scale, scale);
+            });
+
+            // 更新连线
+            boneLines.forEach((bone, i) => {
+                const p1 = positions3D[bone.indices[0]];
+                const p2 = positions3D[bone.indices[1]];
+                const positions = new Float32Array([p1.x, p1.y, p1.z, p2.x, p2.y, p2.z]);
+                bone.line.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                bone.line.visible = true;
+            });
+
+            // 计算手心大概位置 (取掌根0和中指根9的中间)
+            handCenter.copy(positions3D[0]).add(positions3D[9]).multiplyScalar(0.5);
+            
+            // 计算手的“深度”用于缩放摄像机 (利用手掌在屏幕的大小估算)
+            // 简单用 0点到9点的距离
+            const palmSize = positions3D[0].distanceTo(positions3D[9]);
+            // 假设正常距离 palmSize 约为 150
+            handZDepth = palmSize; 
+        }
+
+        function calculateHandState(landmarks) {
+            // 计算 食指指尖(8) 和 拇指指尖(4) 的距离
+            // 在归一化坐标下计算
+            const dx = landmarks[8].x - landmarks[4].x;
+            const dy = landmarks[8].y - landmarks[4].y;
+            const dz = landmarks[8].z - landmarks[4].z;
+            const distance = Math.sqrt(dx*dx + dy*dy + dz*dz);
+
+            // 阈值测试：距离小于 0.05 视为捏合/握拳
+            // 映射 0.15 (张开) -> 0.02 (闭合) 到 0 -> 1
+            pinchStrength = 1 - Math.min(Math.max((distance - 0.02) / (0.15 - 0.02), 0), 1);
+        }
+
+        // --- 7. 动画循环 (物理引擎) ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const positionsAttr = starField.geometry.attributes.position;
+            const posArray = positionsAttr.array;
+
+            // 相机基于手部距离的平滑缩放
+            let targetZoom = 1000;
+            if (isHandDetected) {
+                // 手越大(越近)，相机拉得越近
+                // handZDepth 大概 50(远) - 300(贴脸)
+                targetZoom = 1000 - (handZDepth - 100) * 3; 
+            }
+            camera.position.z += (targetZoom - camera.position.z) * 0.05; // 平滑过渡
+
+            // 粒子物理逻辑
+            for (let i = 0; i < particleCount; i++) {
+                let ix = i * 3;
+                let iy = i * 3 + 1;
+                let iz = i * 3 + 2;
+
+                let px = posArray[ix];
+                let py = posArray[iy];
+                let pz = posArray[iz];
+
+                // 原始位置
+                let ox = originalPositions[ix];
+                let oy = originalPositions[iy];
+                let oz = originalPositions[iz];
+
+                if (isHandDetected) {
+                    // 如果握拳 (pinchStrength > 0.5) -> 强引力 (Gravity)
+                    // 如果张手 (pinchStrength < 0.5) -> 斥力/恢复 (Repulsion/Float)
+
+                    const dx = handCenter.x - px;
+                    const dy = handCenter.y - py;
+                    const dz = handCenter.z - pz; // 手在前方
+                    
+                    // 距离平方
+                    const distSq = dx*dx + dy*dy + dz*dz;
+                    const dist = Math.sqrt(distSq);
+
+                    if (pinchStrength > 0.6) {
+                        // --- 握拳模式：黑洞引力 ---
+                        // 力量随距离衰减
+                        const force = 50000 / (distSq + 1000); 
+                        
+                        velocities[ix] += dx * 0.001 * force;
+                        velocities[iy] += dy * 0.001 * force;
+                        velocities[iz] += dz * 0.001 * force;
+                    } else {
+                        // --- 张手模式：缓慢恢复/扩散 ---
+                        // 向原始位置移动
+                        velocities[ix] += (ox - px) * 0.002;
+                        velocities[iy] += (oy - py) * 0.002;
+                        velocities[iz] += (oz - pz) * 0.002;
+                        
+                        // 加入一点随机扰动模拟能量流动
+                        velocities[ix] += (Math.random()-0.5) * 2;
+                        velocities[iy] += (Math.random()-0.5) * 2;
+                        velocities[iz] += (Math.random()-0.5) * 2;
+                    }
+                } else {
+                    // 没检测到手，缓慢复位
+                    velocities[ix] += (ox - px) * 0.0005;
+                    velocities[iy] += (oy - py) * 0.0005;
+                    velocities[iz] += (oz - pz) * 0.0005;
+                }
+
+                // 应用摩擦力/阻尼 (防止粒子飞太快)
+                velocities[ix] *= 0.92;
+                velocities[iy] *= 0.92;
+                velocities[iz] *= 0.92;
+
+                // 更新位置
+                posArray[ix] += velocities[ix];
+                posArray[iy] += velocities[iy];
+                posArray[iz] += velocities[iz];
+            }
+
+            positionsAttr.needsUpdate = true;
+            
+            // 微微旋转整个宇宙
+            starField.rotation.y += 0.0005;
+
+            renderer.render(scene, camera);
+        }
+
+        // 窗口大小调整适配
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+
+    </script>
+</body>
+</html>
